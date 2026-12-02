@@ -10,12 +10,63 @@ Sistema web de facturación electrónica según las reglas del SRI de Ecuador: c
 
 ```mermaid
 flowchart LR
-    ui["Aplicación web<br/>Angular"] --> api["API REST<br/>Java 21 · Quarkus"]
-    api --> db[("PostgreSQL 18<br/>migraciones con Flyway")]
-    api --> outbox["Outbox de envíos"]
-    outbox --> sri["SRI<br/>(adaptador simulado)"]
-    api --> archivo["Archivo documental<br/>XML y RIDE con hash SHA-256"]
-    api --> obs["Métricas Prometheus<br/>y logs JSON"]
+    ui["🖥️ Aplicación web<br/>Angular"] -- "OIDC bearer" --> rec
+
+    subgraph api["API REST · Java 21 · Quarkus 3"]
+        direction LR
+        rec["Recursos REST<br/>facturas, notas de crédito,<br/>anulaciones, certificados"] --> reglas["Reglas tributarias<br/>impuestos y catálogos por fecha"]
+        reglas --> emision["Emisión<br/>Idempotency-Key y secuencia<br/>con bloqueo pesimista"]
+        worker["Worker del outbox<br/>cada 2 s, reclamo exclusivo"]
+    end
+
+    emision -- "factura + evento<br/>en una transacción" --> db[("PostgreSQL 18<br/>Flyway")]
+    db -- "eventos pendientes" --> worker
+    worker --> sri["SRI<br/>adaptador simulado"]
+    worker --> archivo["Archivo documental<br/>XML firmado y autorizado<br/>con hash SHA-256"]
+```
+
+### Emitir una factura
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Web
+    participant A as API
+    participant D as PostgreSQL
+    participant W as Worker
+    participant S as SRI (simulado)
+
+    U->>A: POST /api/v1/invoices/{id}/issue + Idempotency-Key
+    A->>D: ¿Clave ya usada? Misma petición → misma respuesta, otra → 409
+    A->>D: Bloquea la factura y la secuencia del punto de emisión
+    A->>D: Número sin huecos, clave de acceso y<br/>copia congelada del emisor y del cliente
+    A->>D: Evento en el outbox y auditoría (misma transacción)
+    A-->>U: Factura ISSUED · SRI QUEUED
+    loop Cada 2 segundos
+        W->>D: Reclama eventos pendientes con bloqueo
+    end
+    W->>W: Genera el XML y lo firma
+    W->>S: Recepción y autorización
+    S-->>W: RECIBIDA → AUTORIZADO
+    W->>D: Guarda XML, respuesta y hashes SHA-256
+```
+
+### Estado de un comprobante ante el SRI
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> NOT_SENT: borrador
+    NOT_SENT --> QUEUED: emitir
+    QUEUED --> SENDING: el worker lo reclama
+    SENDING --> RECEIVED: SRI lo recibe
+    RECEIVED --> AUTHORIZED: SRI lo autoriza
+    SENDING --> RETRYABLE_ERROR: fallo transitorio
+    RETRYABLE_ERROR --> SENDING: reintento con espera exponencial, máx. 15 min
+    RETRYABLE_ERROR --> PERMANENT_ERROR: agota los intentos
+    AUTHORIZED --> CANCELLED: anulación confirmada
+    AUTHORIZED --> [*]
+    PERMANENT_ERROR --> [*]: cola de fallidos
 ```
 
 | Capa | Tecnología |
